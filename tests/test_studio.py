@@ -123,6 +123,24 @@ def test_switching_slots_stops_the_previous(studio, tmp_path):
     assert studio._preview_btns["ring2"].toolTip() == "Stop preview"
 
 
+def test_module_comes_from_the_backup_not_the_tree(studio, tmp_path):
+    """#253: with any media tree open, the module is the one the backup has."""
+    tree = tmp_path / "media"
+    (tree / "ring_tones").mkdir(parents=True)
+    (tmp_path / "backup" / "AUDIO_BT").mkdir(parents=True)
+    studio.tree = str(tree)
+    studio.backup = str(tmp_path / "backup")
+    assert studio.module() == "AUDIO_BT"
+
+
+def test_module_falls_back_to_nav_without_a_backup(studio, tmp_path):
+    tree = tmp_path / "media"
+    (tree / "ring_tones").mkdir(parents=True)
+    studio.tree = str(tree)
+    studio.backup = str(tmp_path / "backup-missing")
+    assert studio.module() == "NAV"
+
+
 def test_studio_still_builds_its_tabs(studio):
     """Smoke test: the window and every tab construct without raising."""
     from PySide6.QtWidgets import QTabWidget
@@ -275,3 +293,61 @@ def test_the_two_palettes_actually_differ():
 def test_stylesheet_is_never_empty_for_the_running_scheme():
     """dark is a real branch, so it must resolve to something usable."""
     assert rs.stylesheet().strip()
+
+
+# ------------------------------------------------- tranche-2 #246 firmware guard
+import json as _json
+
+
+def _write_spec(tmp_path, name, firmware, addr="0x01000100"):
+    p = tmp_path / name
+    p.write_text(
+        _json.dumps(
+            {
+                "name": name,
+                "variants": {
+                    "NAV": {
+                        "app_image": "NAV/AppBin/f_BigQuick.bin",
+                        "inf": "NAV/AppBin/f_BigQuick.bin.inf",
+                        "smeg_inf": "NAV/smeg.inf",
+                        "ctrl": "NAV_ctrl.bin",
+                        "base": "0x01000000",
+                        "firmware": firmware,
+                        "patches": [{"addr": addr, "expect": "00", "bytes": "01"}],
+                    }
+                },
+            }
+        )
+    )
+    return str(p)
+
+
+def test_merge_keeps_firmware():
+    import tempfile
+
+    with tempfile.TemporaryDirectory() as td:
+        from pathlib import Path as _P
+
+        t = _P(td)
+        a = _write_spec(t, "a.json", "5.43.A.R2")
+        b = _write_spec(t, "b.json", "5.43.A.R2", addr="0x01000200")
+        merged = rs.merge_patch_specs([a, b])
+        assert merged["variants"]["NAV"]["firmware"] == "5.43.A.R2"
+        assert len(merged["variants"]["NAV"]["patches"]) == 2
+
+
+def test_merge_refuses_mixed_firmware():
+    import tempfile
+
+    with tempfile.TemporaryDirectory() as td:
+        from pathlib import Path as _P
+
+        t = _P(td)
+        a = _write_spec(t, "a.json", "5.43.A.R2")
+        b = _write_spec(t, "b.json", "5.42.B.R4", addr="0x01000200")
+        try:
+            rs.merge_patch_specs([a, b])
+        except SystemExit as e:
+            assert "firmware mismatch" in str(e)
+        else:
+            raise AssertionError("mixed firmware versions must be refused")

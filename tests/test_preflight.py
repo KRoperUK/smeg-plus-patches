@@ -110,6 +110,22 @@ def test_accepts_a_real_source(tmp_path):
     assert "= 7 (AUX)" in out
 
 
+def test_seed_settings_carry_the_no_effect_note(tmp_path):
+    """#254: a clean OK on seed Last_Source must say it does not reach the unit."""
+    r = run(make_pkg(tmp_path, last_source=7))
+    out = r.stdout + r.stderr
+    assert r.returncode == 0, out
+    assert "= 7 (AUX)" in out
+    assert "ignores these values unless they arrive via USER_DATA" in out
+
+
+def test_live_user_data_settings_carry_no_seed_note(tmp_path):
+    """#254: the note belongs to the seed database, not to shipped USER_DATA."""
+    r = run(make_pkg(tmp_path, last_source=7, user_data=True))
+    out = r.stdout + r.stderr
+    assert out.count("ignores these values unless they arrive via USER_DATA") == 1
+
+
 def test_warns_about_a_user_data_payload(tmp_path):
     r = run(make_pkg(tmp_path, last_source=7, user_data=True))
     out = r.stdout + r.stderr
@@ -246,4 +262,119 @@ def test_a_stock_site_shorter_than_its_patch_is_reported_as_stock():
     rep = preflight.Report()
     preflight.check_patches(rep, bytes(img), "NAV")
     rows = [m for _, area, m in rep.rows if "IsAUXSRCAvailable" in m or "0x02247858" in m]
-    assert rows == ["stock    IsAUXSRCAvailable -> return true"]
+    assert rows == ["stock    C_HMI_AUDIO_APP_BASE::IsAUXSRCAvailable -> return true"]
+
+
+# ------------------------------------------------------- tranche-2 #255 dedupe
+def test_known_patches_come_from_the_patch_sets():
+    """The table must cover every module the patch sets describe (#255)."""
+    import preflight
+
+    assert set(preflight.KNOWN_PATCHES) >= {"NAV", "AUDIO_BT", "AUDIO_BT_256"}
+    nav_addrs = {addr for addr, _, _, _ in preflight.KNOWN_PATCHES["NAV"]}
+    assert 0x02247858 in nav_addrs and 0x010346D0 in nav_addrs
+    assert any("AUX" in why for _, _, _, why in preflight.KNOWN_PATCHES["AUDIO_BT_256"]), (
+        "AUDIO_BT_256 rows must not be absent"
+    )
+
+
+def test_competing_patches_at_one_address_read_as_patched():
+    """diagnostic-logging and diagnostic-logsink share 0x010346d0 with different bytes."""
+    import preflight
+
+    img = bytearray(0x1300000)
+    off = 0x010346D0 - 0x01000000
+    img[off : off + 4] = bytes.fromhex("4b4503c4")  # the logsink form
+    rep = preflight.Report()
+    present = preflight.check_patches(rep, bytes(img), "NAV")
+    assert len(present) == 1
+    assert not any("0x010346d0" in m for _, _, m in rep.rows if "unrecognised" in m)
+
+
+def test_read_module_finds_the_alternate_offset_stream(tmp_path):
+    """An image whose stream sits at 0x800 must not report UNKNOWN firmware (#255)."""
+    import zlib as _zlib
+
+    import helpers
+    import preflight
+
+    img = helpers.make_image()
+    raw = b"\x00" * 0x800 + _zlib.compress(bytes(img))
+    pkg = tmp_path / "SMEG_PLUS_UPG"
+    appbin = pkg / "NAV" / "AppBin"
+    appbin.mkdir(parents=True)
+    (appbin / "f_BigQuick.bin").write_bytes(raw)
+
+    got, _, err = preflight.read_module(str(pkg), "NAV")
+
+    assert got == bytes(img)
+    assert err is None
+
+
+def test_load_known_patches_reads_a_single_file(tmp_path):
+    import json as _json
+
+    import preflight
+
+    spec = {
+        "name": "custom",
+        "variants": {
+            "NAV": {
+                "app_image": "NAV/AppBin/f_BigQuick.bin",
+                "inf": "NAV/AppBin/f_BigQuick.bin.inf",
+                "smeg_inf": "NAV/smeg.inf",
+                "ctrl": "NAV_ctrl.bin",
+                "base": "0x01000000",
+                "firmware": "9.99",
+                "patches": [
+                    {
+                        "addr": "0x01000100",
+                        "expect": "00",
+                        "bytes": "01",
+                        "why": "custom probe",
+                    }
+                ],
+            }
+        },
+    }
+    p = tmp_path / "custom.json"
+    p.write_text(_json.dumps(spec))
+
+    table = preflight.load_known_patches([str(p)])
+
+    assert table == {"NAV": [(0x01000100, "00", "01", "custom probe")]}
+
+
+# --- unreadable media is a finding, not an empty partition (#237) --------------
+
+
+def test_corrupt_system_bin_is_reported_not_silent(tmp_path):
+    """A garbage system.bin used to pass the final gate with no finding."""
+    pkg = make_pkg(tmp_path, last_source=4)
+    (pkg / "NAV" / "system.bin").write_bytes(b"this is not a gzip'd tar")
+    r = run(pkg, "--json")
+    data = json.loads(r.stdout)
+    unknowns = [row for row in data["rows"] if row["level"] == "unknown"]
+    assert any("system.bin" in row["message"] for row in unknowns), data["rows"]
+
+
+def test_corrupt_settings_db_is_reported_not_silent(tmp_path):
+    """A corrupt up_common.sqlite used to skip the Last_Source check silently."""
+    import io as _io
+    import tarfile as _tarfile
+
+    pkg = make_pkg(tmp_path, last_source=4)
+    buf = _io.BytesIO()
+    with _tarfile.open(fileobj=buf, mode="w", format=_tarfile.GNU_FORMAT) as tf:
+        blob = b"this is not sqlite"
+        ti = _tarfile.TarInfo("Data_base/sqlite/up_common.sqlite")
+        ti.size = len(blob)
+        ti.mtime = 0
+        tf.addfile(ti, _io.BytesIO(blob))
+    import gzip as _gzip
+
+    (pkg / "NAV" / "system.bin").write_bytes(_gzip.compress(buf.getvalue(), 6))
+    r = run(pkg, "--json")
+    data = json.loads(r.stdout)
+    unknowns = [row for row in data["rows"] if row["level"] == "unknown"]
+    assert any("up_common.sqlite" in row["message"] for row in unknowns), data["rows"]

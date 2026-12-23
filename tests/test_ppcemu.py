@@ -164,6 +164,25 @@ def test_calls_are_recorded_and_really_executed():
     assert [t for _, t in e.calls] == [CALLEE]
 
 
+def test_a_second_call_starts_with_empty_per_call_state():
+    """#249: `reached` and the trace belong to the last call, not every call so far."""
+    other = BASE + 0x2000
+    e = emu(
+        {
+            BASE: [bl(BASE, CALLEE), blr()],
+            other: [li(3, 0), blr()],
+            CALLEE: [li(3, 7), blr()],
+        },
+        trace=True,
+    )
+    assert e.call(BASE) == 7
+    assert e.reached(CALLEE)
+    assert e.call(other) == 0
+    assert not e.reached(CALLEE), "the second call never reaches the callee"
+    assert e.calls == [], "no calls happen in the straight-line second function"
+    assert not any(line.startswith("%08x" % CALLEE) for line in e.log)
+
+
 def test_a_stub_replaces_the_callee_and_its_body_never_runs():
     e = emu({BASE: [bl(BASE, CALLEE), blr()], CALLEE: [li(3, 7), blr()]}, trace=True)
     e.stub(CALLEE, 99)
@@ -213,7 +232,6 @@ def test_stub_all_isolates_a_function_except_what_you_exempt():
 
 def test_nopping_a_branch_changes_what_is_reached():
     """The pattern every patch in this repo relies on, in miniature."""
-    guard = BASE + 0x10
     layout = {
         BASE: [
             stwu(1, -16, 1),
@@ -227,8 +245,6 @@ def test_nopping_a_branch_changes_what_is_reached():
         ],
         CALLEE: [li(3, 123), blr()],
     }
-    assert guard  # the beq sits at BASE+0x14
-
     stock = emu(dict(layout))
     stock.call(BASE)
     assert not stock.reached(CALLEE)
@@ -278,3 +294,11 @@ def test_an_unseeded_bss_global_reads_as_zero():
     """lwz r3, 0(r3) from BSS: the zero page stands in for uninitialised data."""
     e = ppcemu.Emulator(image({BASE: [0x80630000, blr()]}, size=0x1000))
     assert e.call(BASE, [BASE + 0x90000]) == 0
+
+
+def test_exceeding_the_call_budget_sets_an_error():
+    """An over-budget run used to return mid-function garbage with no error set (#256)."""
+    e = emu({BASE: [bl(BASE, BASE), blr()]}, max_calls=3)
+    e.call(BASE)
+    assert e.error is not None
+    assert "call budget" in e.error

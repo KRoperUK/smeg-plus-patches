@@ -30,10 +30,13 @@ usage:
 """
 
 import argparse
+import gzip
+import io
 import json
 import os
-import re
 import sys
+import tarfile
+from pathlib import Path
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -41,20 +44,39 @@ sys.path.insert(0, HERE)
 import struct  # noqa: E402
 
 from appimage import crc32_file  # noqa: E402
-from smeglib import s32, stale_trailers  # noqa: E402
+from smeglib import (  # noqa: E402
+    read_inf_field,
+    read_inf_fields,
+    roundup,
+    stale_trailers,
+)
 
-# `smeg.inf` carries BSP_CRC32 and BIGQUICK_CRC32, which are different things entirely, so
-# the sidecar match has to be a bare CRC32 field and not a suffix of another key
-INF_SIDECAR_RE = re.compile(rb"(?<![A-Z_])CRC32: (-?\d+)")
-SMEG_CRC_RE = re.compile(rb"BIGQUICK_CRC32: (-?\d+)")
 MODULE_IMAGE = os.path.join("AppBin", "f_BigQuick.bin")
+SIZE_KEYS = ("SIZE",) + tuple("SIZE_%d" % n for n in (1, 2, 4, 8, 16, 32))
 
 
-def read_field(path, regex):
+def tar_content_sizes(path):
+    """The SIZE values a `system.bin.inf` must carry for this partition.
+
+    `SIZE` is the sum of the tar members' sizes (headers and padding excluded);
+    each `SIZE_n` rounds every member up to an n-KiB block first.
+    """
+    raw = gzip.decompress(Path(path).read_bytes())
+    sizes = []
+    with tarfile.open(fileobj=io.BytesIO(raw), mode="r:") as tf:  # noqa: SIM115  # reads a BytesIO, not a file descriptor
+        for m in tf.getmembers():
+            if m.isfile():
+                sizes.append(m.size)
+    out = {"SIZE": sum(sizes)}
+    for n in (1, 2, 4, 8, 16, 32):
+        out["SIZE_%d" % n] = sum(roundup(s, n * 1024) for s in sizes)
+    return out
+
+
+def read_field(path, field):
     """The integer in a text field, or None when the field is absent."""
     with open(path, "rb") as fh:
-        m = regex.search(fh.read(1 << 16))
-    return int(m.group(1)) if m else None
+        return read_inf_field(fh.read(1 << 16), field)
 
 
 def records(path):
@@ -81,6 +103,9 @@ def audit(root):
     problems = []
 
     def bad(kind, where, detail):
+        # Forward slashes even on Windows: `where` values are display/JSON paths and
+        # the tests (and the tar namespace) spell them with `/` on every platform.
+        where = where.replace(os.sep, "/") if isinstance(where, str) else where
         problems.append({"kind": kind, "where": where, "detail": detail})
 
     # 1. every *.inf sidecar describes the file beside it
@@ -89,7 +114,7 @@ def audit(root):
             if not n.endswith(".inf"):
                 continue
             inf = os.path.join(dirpath, n)
-            declared = read_field(inf, INF_SIDECAR_RE)
+            declared = read_field(inf, "CRC32")
             if declared is None:
                 continue  # smeg.inf and friends carry other fields; checked separately
             sibling = inf[: -len(".inf")]
@@ -102,12 +127,12 @@ def audit(root):
                 )
                 continue
             actual = crc32_file(sibling)
-            if declared != s32(actual):
+            if declared != actual:
                 bad(
                     "inf-sidecar",
                     rel,
                     "declares CRC32 %d, but %s hashes to %d"
-                    % (declared, os.path.basename(sibling), s32(actual)),
+                    % (declared, os.path.basename(sibling), actual),
                 )
 
     # 2. each *application* module's smeg.inf and its own manifest.
@@ -125,15 +150,15 @@ def audit(root):
 
         smeg = os.path.join(mod_dir, "smeg.inf")
         if os.path.isfile(smeg):
-            declared = read_field(smeg, SMEG_CRC_RE)
+            declared = read_field(smeg, "BIGQUICK_CRC32")
             if declared is None:
                 bad("smeg-inf", os.path.join(mod, "smeg.inf"), "no BIGQUICK_CRC32 field")
-            elif declared != s32(image_crc):
+            elif declared != image_crc:
                 bad(
                     "smeg-inf",
                     os.path.join(mod, "smeg.inf"),
                     "declares BIGQUICK_CRC32 %d, but the image hashes to %d"
-                    % (declared, s32(image_crc)),
+                    % (declared, image_crc),
                 )
 
         manifest = os.path.join(root, "%s_ctrl.bin" % mod)
@@ -157,7 +182,49 @@ def audit(root):
                     "does not record the CRC of %s (%#010x)" % (label, want),
                 )
 
-    # 3. the root manifest describes every module manifest
+    # 3. every media partition's SIZE fields describe the inflated system.bin.
+    #
+    # Nothing read these until now: SIZE flipped to 1 with a consistent CRC cascade
+    # audited clean, yet the updater uses SIZE for its media space check. SIZE must
+    # equal the contents size exactly; each SIZE_n must cover at least the
+    # block-rounded contents (the vendor's _1/_2/_4 carry an offset the patcher
+    # preserves but does not model, so those only get a lower bound).
+    for mod in modules(root):
+        system = os.path.join(root, mod, "system.bin")
+        if not os.path.isfile(system):
+            continue
+        rel = os.path.join(mod, "system.bin")
+        if not os.path.isfile(system + ".inf"):
+            bad("inf-size", rel + ".inf", "missing: the SIZE fields cannot be checked")
+            continue
+        try:
+            actual = tar_content_sizes(system)
+        except Exception as e:
+            bad("inf-size", rel, "does not inflate as a gzip'd tar: %s" % e)
+            continue
+        with open(system + ".inf", "rb") as fh:
+            declared = read_inf_fields(fh.read(), SIZE_KEYS)
+        if declared.get("SIZE") is None:
+            bad("inf-size", rel + ".inf", "no SIZE field")
+        elif declared["SIZE"] != actual["SIZE"]:
+            bad(
+                "inf-size",
+                rel + ".inf",
+                "declares SIZE %d, but the tar contents hold %d bytes"
+                % (declared["SIZE"], actual["SIZE"]),
+            )
+        for key in SIZE_KEYS[1:]:
+            if declared.get(key) is None:
+                bad("inf-size", rel + ".inf", "no %s field" % key)
+            elif declared[key] < actual[key]:
+                bad(
+                    "inf-size",
+                    rel + ".inf",
+                    "declares %s %d, below the %d bytes the contents round up to"
+                    % (key, declared[key], actual[key]),
+                )
+
+    # 4. the root manifest describes every module manifest
     root_manifest = os.path.join(root, "ctrl.bin")
     if not os.path.isfile(root_manifest):
         bad("manifest", "ctrl.bin", "missing from the package root")
@@ -215,10 +282,11 @@ def main(argv=None):
     warnings = [
         {"kind": "trailer", "where": rel, "detail": STALE_TRAILER} for rel in stale_trailers(root)
     ]
+    nothing = not info["modules"] or not info["application_modules"]
 
     if args.json:
         print(json.dumps({"summary": info, "problems": problems, "warnings": warnings}, indent=2))
-        return 1 if problems else 0
+        return 1 if problems or nothing else 0
 
     print("package : %s" % root)
     print("modules : %s" % (", ".join(info["modules"]) or "none"))

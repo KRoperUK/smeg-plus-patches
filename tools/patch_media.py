@@ -102,21 +102,13 @@ class Partition:
         try:
             self.tar_bytes = gzip.decompress(raw)
             self.tf = tarfile.open(fileobj=io.BytesIO(self.tar_bytes), mode="r:")  # noqa: SIM115  # reads a BytesIO, not a file descriptor
-        except Exception as e:
+        except (OSError, tarfile.TarError, EOFError) as e:
             die("could not read %s: %s" % (self.bin, e))
         self.members = self.tf.getmembers()
         self.data = {}
         for m in self.members:
             if m.isfile():
                 self.data[m.name] = self.tf.extractfile(m).read()
-
-    def size_fields(self, data=None):
-        """Our own computation. Kept for reference — see adjusted_size_fields()."""
-        data = data if data is not None else self.data
-        fields = {"SIZE": sum(len(v) for v in data.values())}
-        for n in (1, 2, 4, 8, 16, 32):
-            fields["SIZE_%d" % n] = sum(roundup(len(v), n * 1024) for v in data.values())
-        return fields
 
     def build_tar(self, data):
         out = io.BytesIO()
@@ -132,6 +124,16 @@ class Partition:
                 else:
                     tf.addfile(m)
         return out.getvalue()
+
+
+def _rel(path, start):
+    """A `relpath` in the tar member namespace: forward slashes on every platform."""
+    return os.path.relpath(path, start).replace(os.sep, "/")
+
+
+def _only(names):
+    """An `--only` set in the tar member namespace."""
+    return {n.replace(os.sep, "/") for n in names}
 
 
 def diff_tree(part, tree, only=None):
@@ -153,7 +155,7 @@ def diff_tree(part, tree, only=None):
             same.append(name)
     for root, _dirs, files in os.walk(tree):
         for f in files:
-            rel = os.path.relpath(os.path.join(root, f), tree)
+            rel = _rel(os.path.join(root, f), tree)
             if rel not in part.data:
                 extra.append(rel)
     return changes, missing, same, extra
@@ -270,11 +272,11 @@ def cmd_restore(args):
     src_root = os.path.join(args.backup, args.module) if args.module else args.backup
     if not os.path.isdir(src_root):
         die("no backup for that module at %s" % src_root)
-    only = set(args.only or [])
+    only = _only(args.only or [])
     n = 0
     for root, _d, files in os.walk(src_root):
         for f in files:
-            rel = os.path.relpath(os.path.join(root, f), src_root)
+            rel = _rel(os.path.join(root, f), src_root)
             if only and rel not in only:
                 continue
             dest = os.path.join(args.tree, rel)
@@ -289,7 +291,7 @@ def cmd_restore(args):
 
 def cmd_apply(args):
     part = Partition(args.package, args.module)
-    only = set(args.only or []) or None
+    only = _only(args.only or []) or None
     changes, missing, same, extra = diff_tree(part, args.tree, only)
 
     if extra:
@@ -298,6 +300,12 @@ def cmd_apply(args):
             % len(extra)
         )
         for e in extra[:10]:
+            print("   ", e)
+    if missing:
+        print(
+            "note: %d file(s) in the partition are not in the tree and will be kept:" % len(missing)
+        )
+        for e in missing[:10]:
             print("   ", e)
     if not changes:
         die(
@@ -328,6 +336,12 @@ def cmd_apply(args):
     base = args.ctrl_from or args.package
     mod_ctrl_path = os.path.join(base, "%s_ctrl.bin" % args.module)
     root_ctrl_path = os.path.join(base, "ctrl.bin")
+    for _p in (mod_ctrl_path, root_ctrl_path):
+        if not os.path.exists(_p):
+            die(
+                "no manifests at %s — omit --ctrl-from unless an application "
+                "patch step already wrote them there" % base
+            )
     old_mod = Path(mod_ctrl_path).read_bytes()
     old_root = Path(root_ctrl_path).read_bytes()
 

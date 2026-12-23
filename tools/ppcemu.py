@@ -210,6 +210,9 @@ class Emulator:
             return
         self.calls.append((address, target))
         if len(self.calls) > self.max_calls:
+            self.error = "call budget of %d exceeded; results past this point are garbage" % (
+                self.max_calls,
+            )
             uc.emu_stop()
             return
         stubbed = target in self.stubs or (self.stub_all and target not in self.run_for_real)
@@ -243,6 +246,9 @@ class Emulator:
 
     def call(self, addr, args=(), max_insns=200000, timeout=10_000_000):
         """Call a function. Returns r3. Stops when it returns, faults or runs too long."""
+        self.calls = []
+        self.unmapped = []
+        self.log = []
         uc = self.uc
         sp = STACK_TOP - 0x1000
         uc.mem_write(sp - 0x800, b"\x00" * 0x1000)  # a clean frame each time
